@@ -1,10 +1,9 @@
 name: Epic Awesome Gamer (Scheduled)
 
 on:
-  workflow_dispatch: # 手动触发
+  workflow_dispatch: # Manuel tetikleme
   schedule:
-    # 每周四 UTC 15:20 运行一次（北京时间周四 23:20）
-    # 该时间点放在 Epic 周免刷新之后，避免过早触发。
+    # Her Perşembe UTC 15:20 (TR saatiyle 18:20), Epic haftalık ücretsiz oyunları yenilendikten sonra çalışır.
     - cron: '20 15 * * 4'
 
 env:
@@ -26,7 +25,7 @@ jobs:
     # variables -> Actions -> Variables). Defaults to 60 minutes.
     timeout-minutes: ${{ fromJSON(vars.JOB_TIMEOUT_MINUTES || '60') }}
 
-    # 默认不在主仓库自身执行定时任务；Fork 后的仓库会正常运行。
+    # Ana kaynak repoda otomatik çalışmaz; fork/klon repolarda çalışır.
     if: github.repository != 'Ronchy2000/epic-freebies-helper'
 
     steps:
@@ -44,7 +43,15 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb libxml2-dev libxslt-dev
+          sudo apt-get install -y xvfb libxml2-dev libxslt-dev x11vnc novnc websockify
+
+      - name: Install cloudflared
+        if: (vars.CAPTCHA_SOLVER || 'manual') == 'manual'
+        run: |
+          curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /tmp/cloudflared
+          sudo install -m 0755 /tmp/cloudflared /usr/local/bin/cloudflared
+          rm -f /tmp/cloudflared
+          cloudflared --version
 
       - name: Install dependencies
         run: uv sync
@@ -54,8 +61,8 @@ jobs:
           PYTHONPATH: app
         run: uv run python scripts/check_hcaptcha_contract.py
 
-      # 增加 GITHUB_TOKEN 以降低 Camoufox 下载时的 403 频率限制。
-      # 即使这里失败，运行时也可以回退到 Playwright Firefox。
+      # 403 hız sınırına takılmamak için Camoufox indirmesinde GITHUB_TOKEN kullanılır.
+      # Bu adım başarısız olsa bile çalışma sırasında Playwright Firefox yedeğine geçer.
       - name: Install Camoufox
         continue-on-error: true
         env:
@@ -78,6 +85,8 @@ jobs:
           WXPUSH_USERID: ${{ secrets.WXPUSH_USERID }}
           WXPUSH_TEMPLATE_ID: ${{ secrets.WXPUSH_TEMPLATE_ID }}
           WXPUSH_BASE_URL: ${{ secrets.WXPUSH_BASE_URL }}
+          CAPTCHA_SOLVER: ${{ vars.CAPTCHA_SOLVER || 'manual' }}
+          MANUAL_CAPTCHA_TIMEOUT_SECONDS: ${{ vars.MANUAL_CAPTCHA_TIMEOUT_SECONDS || '300' }}
           LLM_PROVIDER: ${{ vars.LLM_PROVIDER || secrets.LLM_PROVIDER }}
           # API keys must be stored in GitHub Actions Secrets (not Variables).
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -94,18 +103,18 @@ jobs:
           BROWSER_PROXY: ${{ secrets.BROWSER_PROXY }}
           HEADLESS: virtual
           DISABLE_BEZIER_TRAJECTORY: false
-          # 在 Actions 中我们依靠 GitHub 的 cron 触发，所以关闭内部调度器
+          # Actions üzerinde GitHub cron zamanlaması kullanıldığı için dahili zamanlayıcı kapalıdır.
           ENABLE_APSCHEDULER: false
-          # 移动端限免（默认关闭）。开启方式：仓库 Settings -> Secrets and
-          # variables -> Actions -> Variables 里新增 EPIC_MOBILE_ANDROID=true /
-          # EPIC_MOBILE_IOS=true，无需改工作流文件。
+          # Mobil ücretsiz oyunlar (varsayılan kapalı). Açmak için Settings -> Secrets and
+          # variables -> Actions -> Variables altında EPIC_MOBILE_ANDROID=true / EPIC_MOBILE_IOS=true ekleyin.
           EPIC_MOBILE_ANDROID: ${{ vars.EPIC_MOBILE_ANDROID || 'false' }}
           EPIC_MOBILE_IOS: ${{ vars.EPIC_MOBILE_IOS || 'false' }}
           MPLBACKEND: Agg
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PYTHONPATH: app
         run: |
-          echo "🚀 启动定时领取任务（支持 Gemini/AiHubMix/GLM）..."
+          echo "🚀 Epic ücretsiz oyun alma görevi başlatılıyor (Telegram Manuel CAPTCHA / Gemini / GLM)..."
+          uv run python -m py_compile app/settings.py app/extensions/hcaptcha_runtime.py app/services/manual_captcha_service.py app/services/telegram_notification_service.py
           xvfb-run --auto-servernum --server-num=1 --server-args='-screen 0, 1920x1080x24' uv run app/deploy.py
 
       - name: Write success summary
@@ -115,21 +124,19 @@ jobs:
             'unable to download any more free games|wait 24 hours before trying again|24-hour free-game limit detected' \
             app/volumes/logs/ app/volumes/runtime/ 2>/dev/null; then
             {
-              echo "## Run stopped: Epic 24-hour limit"
+              echo "## Çalışma durduruldu: Epic 24 saat limiti"
               echo
-              echo "Action 已正常结束，但本次领取未成功：Epic 已限制该账号继续领取免费游戏。"
+              echo "İşlem hatasız tamamlandı ancak Epic bu hesap için ücretsiz oyun alımını geçici olarak kısıtladı."
               echo
-              echo "No successful claim was confirmed for the affected account. Wait at least 24 hours before running the workflow again."
+              echo "Tekrar denemeden önce en az 24 saat bekleyin."
             } >> "$GITHUB_STEP_SUMMARY"
           else
             {
-              echo "## Run completed"
+              echo "## İşlem tamamlandı"
               echo
-              echo "The workflow completed successfully."
+              echo "Workflow başarıyla tamamlandı."
               echo
-              echo "- Share successful runs here: [Share your successful runs here / 成功领取的来这里留言！ #3](https://github.com/Ronchy2000/epic-freebies-helper/discussions/3)"
-              echo "- If the game was already in your library, Epic may not send a separate confirmation email. Review the logs and artifacts when verification is needed."
-              echo "- If you later report an issue from a private fork, upload the artifact zip files because maintainers cannot access private Actions pages."
+              echo "- Oyun kütüphanede zaten mevcutsa Epic ayrıca onay e-postası göndermeyebilir. Gerektiğinde log ve artifact kayıtlarını inceleyebilirsiniz."
             } >> "$GITHUB_STEP_SUMMARY"
           fi
 
@@ -140,68 +147,64 @@ jobs:
             'unable to download any more free games|wait 24 hours before trying again|free-game redemption rate limit detected' \
             app/volumes/logs/ app/volumes/runtime/ 2>/dev/null; then
             {
-              echo "## Claim not completed: Epic 24-hour limit"
+              echo "## Oyun alma tamamlanamadı: Epic 24 saat limiti"
               echo
-              echo "本次领取未成功：Epic 已限制该账号继续领取免费游戏。"
+              echo "Epic bu hesap için ücretsiz oyun alma işlemini geçici olarak engelledi."
               echo
-              echo "Epic blocked additional free-game redemptions for the affected account. This run did not confirm a successful claim for that account."
-              echo
-              echo "Wait at least 24 hours before running the workflow again. Repeated retries during this period will not complete the claim."
+              echo "Tekrar denemeden önce en az 24 saat bekleyin."
             } >> "$GITHUB_STEP_SUMMARY"
           elif grep -Rqs -E 'Invalid LLM configuration' app/volumes/logs/ 2>/dev/null; then
             {
-              echo "## Claim not completed: LLM configuration error"
+              echo "## İşlem tamamlanamadı: LLM yapılandırma hatası"
               echo
-              echo "本次领取未完成：LLM 提供方与 API Key 配置不匹配或未填写。"
+              echo "LLM sağlayıcısı ile API anahtarı eşleşmiyor veya eksik."
               echo
-              echo "- 请确认 \`GLM_API_KEY\`（或 \`GEMINI_API_KEY\`）填在仓库的 **Secrets** 中，而不是 **Variables**。"
-              echo "- 请确认 \`LLM_PROVIDER\`（\`glm\` / \`gemini\`）与实际填写的 API Key 对应。"
+              echo "- \`GLM_API_KEY\` (veya \`GEMINI_API_KEY\`) değerinin **Variables** yerine **Secrets** bölümüne eklendiğinden emin olun."
+              echo "- \`LLM_PROVIDER\` (\`glm\` / \`gemini\`) değerinin girdiğiniz API anahtarıyla eşleştiğini kontrol edin."
             } >> "$GITHUB_STEP_SUMMARY"
           elif grep -Rqs -E 'Invalid Epic account configuration|EPIC_ACCOUNTS contains no valid entries' app/volumes/logs/ 2>/dev/null; then
             {
-              echo "## Claim not completed: Epic account configuration error"
+              echo "## İşlem tamamlanamadı: Epic hesap bilgisi hatası"
               echo
-              echo "本次领取未完成：Epic 账号凭据配置缺失或格式无效。"
+              echo "Epic hesap bilgileri eksik veya geçersiz."
               echo
-              echo "- 请检查仓库 **Secrets** 中的 \`EPIC_EMAIL\` / \`EPIC_PASSWORD\`（或 \`EPIC_ACCOUNTS\`）。"
+              echo "- **Secrets** bölümündeki \`EPIC_EMAIL\` / \`EPIC_PASSWORD\` (veya \`EPIC_ACCOUNTS\`) değerlerini kontrol edin."
             } >> "$GITHUB_STEP_SUMMARY"
           elif grep -Rqs -E 'Epic 2FA is still enabled|requires two-factor authentication' app/volumes/logs/ 2>/dev/null; then
             {
-              echo "## Claim not completed: Epic 2FA required"
+              echo "## İşlem tamamlanamadı: Epic 2FA gerekli"
               echo
-              echo "本次领取未完成：Epic 账号开启了二步验证（2FA）。"
+              echo "Epic hesabında iki aşamalı doğrulama (2FA) açık."
               echo
-              echo "- 若使用验证器 App，请在 Secrets 中配置 \`EPIC_TOTP_SECRET\`；否则请在 Epic 安全设置中关闭 2FA 后重跑。"
+              echo "- Doğrulayıcı uygulama kullanıyorsanız Secrets bölümüne \`EPIC_TOTP_SECRET\` ekleyin veya Epic güvenlik ayarlarından 2FA'yı kapatıp tekrar çalıştırın."
             } >> "$GITHUB_STEP_SUMMARY"
           elif grep -Rqs -E 'privacy-policy|MFA setup prompt' app/volumes/logs/ 2>/dev/null; then
             {
-              echo "## Claim not completed: Manual Epic confirmation required"
+              echo "## İşlem tamamlanamadı: Manuel Epic onayı gerekiyor"
               echo
-              echo "本次领取未完成：Epic 要求在正常浏览器中完成一次人工确认（隐私政策或 MFA 引导页）。"
+              echo "Epic, normal bir tarayıcıdan bir kez manuel onay (gizlilik politikası veya MFA yönlendirmesi) tamamlamanızı istiyor."
             } >> "$GITHUB_STEP_SUMMARY"
           elif grep -Rqs -E 'Refused to submit checkout without a verified zero total|Epic cart contains non-free' app/volumes/logs/ 2>/dev/null; then
             {
-              echo "## Claim stopped by checkout safety guard"
+              echo "## İşlem güvenlik koruması tarafından durduruldu"
               echo
-              echo "本次领取已由安全护栏主动中止：检测到购物车存在非免费商品或结账总价无法确认为 0 元。"
+              echo "Sepette ücretli ürün tespit edildiği veya toplam tutar 0 olarak doğrulanamadığı için ödeme adımı durduruldu."
               echo
-              echo "Existing cart items were preserved untouched and no order was submitted."
+              echo "Sepetteki mevcut ürünlere dokunulmadı ve sipariş gönderilmedi."
             } >> "$GITHUB_STEP_SUMMARY"
           else
             {
-              echo "## Claim not completed"
+              echo "## İşlem tamamlanamadı"
               echo
-              echo "本次领取未完成，不能视为领取成功。"
+              echo "Workflow, tüm uygun oyunlar kütüphaneye eklenmeden hata ile sonlandı."
               echo
-              echo "The workflow failed before all available games were confirmed in the library. Do not treat this run as a successful claim."
-              echo
-              echo "Review the failed step and uploaded runtime/log artifacts for the specific cause."
+              echo "Ayrıntılı neden için başarısız adımı ve yüklenen log/ekran görüntüsü artifact kayıtlarını inceleyin."
             } >> "$GITHUB_STEP_SUMMARY"
           fi
           if [ -s app/volumes/logs/error.log ]; then
             {
               echo
-              echo "### Recent error lines (redacted)"
+              echo "### Son hata satırları (sansürlenmiş)"
               echo '```text'
               grep -E '\| ERROR\s+\|' app/volumes/logs/error.log | tail -n 8 || tail -n 8 app/volumes/logs/error.log
               echo '```'
