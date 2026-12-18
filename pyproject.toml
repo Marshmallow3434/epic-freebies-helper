@@ -9,6 +9,9 @@ dependencies = [
     "httpx>=0.28.1",
     "pyotp>=2.9.0",
     "browserforge>=1.2.4",
+    "google-genai>=3.8.0",
+    "loguru>=0.7.3",
+    "pytz>=2025.2",
 ]
 requires-python = ">=3.12,<=3.13"
 authors = [

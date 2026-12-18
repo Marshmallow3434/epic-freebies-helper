@@ -9,9 +9,6 @@ from hcaptcha_challenger.models import INV
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import SettingsConfigDict
 
-from extensions.hcaptcha_adapter import apply_hcaptcha_drag_patch
-from extensions.llm_adapter import apply_llm_patch
-
 # hcaptcha-challenger 0.19.0 does not sanitize the payload-branch cache key.
 _INVALID_CACHE_KEY_TRANSLATION = str.maketrans("", "", "".join(INV) + '"\r')
 
@@ -67,7 +64,8 @@ class EpicSettings(AgentConfig):
         default="", description="Optional Gemini-compatible base URL override"
     )
 
-    GEMINI_MODEL: str = Field(default="gemini-2.5-pro", description="Gemini default model")
+    GEMINI_MODEL: str = Field(default="gemini-4-hydrogen", description="Gemini default model")
+    gemini_api_key_is_bridged: bool = Field(default=False, exclude=True)
 
     LLM_PROVIDER: str = Field(default="", description="Supported values: gemini, glm")
 
@@ -101,8 +99,8 @@ class EpicSettings(AgentConfig):
     EPIC_ACCOUNTS: SecretStr | None = Field(
         default=None, description="Optional multiline email:password account list"
     )
-    EPIC_EMAIL: str = Field(default=lambda: _env("EPIC_EMAIL", ""))
-    EPIC_PASSWORD: SecretStr = Field(default=lambda: _env("EPIC_PASSWORD", ""))
+    EPIC_EMAIL: str = Field(default_factory=lambda: _env("EPIC_EMAIL", ""))
+    EPIC_PASSWORD: SecretStr = Field(default_factory=lambda: _env("EPIC_PASSWORD", ""))
     DISABLE_BEZIER_TRAJECTORY: bool = Field(default=False)
     RETRY_ON_FAILURE: bool = Field(
         default=False,
@@ -162,6 +160,9 @@ class EpicSettings(AgentConfig):
         # Seed it before field validation so GLM-only environments work in local runs and CI.
         if gemini_key is None and glm_key is not None:
             data["GEMINI_API_KEY"] = glm_key
+            data["gemini_api_key_is_bridged"] = True
+        else:
+            data["gemini_api_key_is_bridged"] = False
 
         return data
 
@@ -194,6 +195,7 @@ class EpicSettings(AgentConfig):
 
         if self.GEMINI_API_KEY is None and self.GLM_API_KEY is not None:
             self.GEMINI_API_KEY = self.GLM_API_KEY
+            self.gemini_api_key_is_bridged = True
 
         provider_default = self.GLM_MODEL if provider == "glm" else self.GEMINI_MODEL
         if not self.CHALLENGE_CLASSIFIER_MODEL:
@@ -245,17 +247,12 @@ class EpicSettings(AgentConfig):
 
         return None
 
+    @property
+    def resolved_gemini_api_key(self) -> str:
+        if self.gemini_api_key_is_bridged or self.GEMINI_API_KEY is None:
+            return ""
+        return self.GEMINI_API_KEY.get_secret_value().strip()
+
 
 settings = EpicSettings()
 settings.ignore_request_questions = ["Please drag the crossing to complete the lines"]
-if settings.CAPTCHA_SOLVER == "manual":
-    from hcaptcha_challenger.agent import AgentV
-
-    def _manual_agent_init(self, page, agent_config=None, **kwargs):
-        self.page = page
-        self.agent_config = agent_config
-
-    AgentV.__init__ = _manual_agent_init
-else:
-    apply_llm_patch(settings)
-    apply_hcaptcha_drag_patch()

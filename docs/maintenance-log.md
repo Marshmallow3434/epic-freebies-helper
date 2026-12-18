@@ -1607,3 +1607,32 @@
 - 根因判断：移动端服务直接读取进程环境，应用的 `.env` 设置加载不会导出这两个开关；商店安装支持地区也不能直接用于判断具体商品的领取资格。
 - 改动文件：`README.md`、`README.en.md`、`.env.example`、`docs/maintenance-log.md`。
 - 处理结果：说明 Actions Variables 和本地进程环境的设置方式，以及两个开关默认关闭、不同平台需分别领取。iOS 地区说明改为引用 Epic 官方页面，建议用户先核实自己账号的领取资格。只改文档和配置注释，未改变运行逻辑；静态核对配置名及命令，未执行领取或测试。
+
+### 2026-12-18 切换为「仅报告 + Gemini AI 游戏评估 + Telegram 推送」模式
+
+- 现象：
+  - 用户要求不再自动登录 Epic 账号、不再触发 hCaptcha 或尝试下单购买，改为每周仅获取 Epic 本周免费游戏清单，利用 `GEMINI_API_KEY` 联网收集并分析游戏信息，按指定评分体系、分类标准、10 项必查细节与双决策给出结论后推送通知。
+- 根因判断：
+  - Epic `freeGamesPromotions` 公开接口即可直接获取当前生效的周免游戏及土耳其区商店链接，无需启动 Camoufox/Playwright 浏览器或模拟登录结账。
+  - 原仓库锁定的 `google-genai` 为 `1.73.1`，且 `app/settings.py` 在模块导入时全局 monkey-patch `genai.Client` 与 `AgentV.__init__`，会干扰新版 `google-genai >= 3.8.0` 的 Interactions API（`google_search` + 结构化 JSON Schema 输出）。
+  - 同时，升级至 `pydantic 2.14.4` / `pydantic-settings 2.14.0` 后暴露了 `app/settings.py` 中 `EPIC_EMAIL` / `EPIC_PASSWORD` 使用 `Field(default=lambda: ...)` 而非 `Field(default_factory=lambda: ...)` 的历史笔误，导致配置实例化直接报 `ValidationError`。
+  - 原 Actions cron（`20 15 * * 4`）在冬令时（UTC 16:00 重置）会早于 Epic 周免刷新时间，需要顺延至 `20 16 * * 4`（UTC 16:20 / 土耳其时间 19:20）。
+- 改动文件：
+  - `pyproject.toml`、`uv.lock`
+  - `app/models.py`
+  - `app/settings.py`
+  - `app/services/epic_promotions_service.py`（新增）
+  - `app/services/game_review_service.py`（新增）
+  - `app/services/telegram_notification_service.py`
+  - `app/deploy.py`
+  - `.github/workflows/epic-gamer.yml`
+  - `.env.example`
+  - `docs/maintenance-log.md`
+- 处理结果：
+  - 升级依赖至 `google-genai>=3.8.0`（锁版本 `3.11.1`），并将 `GEMINI_MODEL` 默认值更新为 `gemini-4-hydrogen`（过时模型自动回退至 `gemini-4-hydrogen`）。
+  - 在 `app/settings.py` 移除导入期 `apply_llm_patch` / `apply_hcaptcha_drag_patch` / `AgentV.__init__` 注入，恢复 `EPIC_EMAIL` / `EPIC_PASSWORD` 的 `default_factory`，并增加 `gemini_api_key_is_bridged` 与 `resolved_gemini_api_key` 防止误将 `GLM_API_KEY` 当作 `GEMINI_API_KEY` 发送至 Gemini 接口。
+  - 新增 `app/services/epic_promotions_service.py`，通过 HTTP 获取 Epic 土耳其区当前生效免费游戏（过滤 `upcomingPromotionalOffers`，兼容 `OTHERS` / `BUNDLE` / slug 优先级与原价/截止时间提取）。
+  - 新增 `app/services/game_review_service.py`，结合 Steam Store API（`storesearch` + `appdetails`）校验与 `google-genai` Interactions API（`google_search` + 扁平化 `GameReview` JSON Schema）输出土耳其语深度评估，覆盖 10 项必查细节、4 档确定性评分区间、5 类 AI 归类、土耳其语支持、最大缺点、付费购买测试、“是否值得入库 / 是否值得游玩”双决策、最终结论以及 Epic/Steam 评分与链接，并生成 Markdown/JSON 报告。
+  - 扩展 `app/services/telegram_notification_service.py`，保留旧汇总函数兼容性的同时新增 `build_telegram_weekly_review_messages`（按行边界安全切分 `<= 3800` 字符 HTML 消息并全量转义）与 `send_weekly_review_to_telegram` / `send_error_to_telegram`。
+  - 重写 `app/deploy.py` 与 `.github/workflows/epic-gamer.yml` 为无浏览器、无下单的纯报告流程；移除 `xvfb` / `cloudflared` / `Camoufox` / `Playwright Firefox` 安装步骤，调整 cron 为 `20 16 * * 4`，将生成的 `weekly_review_report.md` 写入 `$GITHUB_STEP_SUMMARY` 并保留 runtime/logs 产物上传。
+  - 验证结果：遵循仓库规则未执行单元测试；已完成 `uv lock` / `uv sync`（`google-genai==3.11.1`）、`py_compile`、`black -C -l 100`、`ruff check`、静态模块导入与扁平 JSON Schema/纯函数校验、workflow YAML 解析校验及 `git diff --check`，均全部通过。未在本地执行带真实 `GEMINI_API_KEY` 或 `TELEGRAM_BOT_TOKEN` 的线上端到端发送。
