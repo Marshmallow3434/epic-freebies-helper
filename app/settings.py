@@ -71,6 +71,17 @@ class EpicSettings(AgentConfig):
 
     LLM_PROVIDER: str = Field(default="", description="Supported values: gemini, glm")
 
+    CAPTCHA_SOLVER: str = Field(
+        default="llm",
+        description="Supported values: llm, manual (manual sends temporary Telegram link)",
+    )
+    MANUAL_CAPTCHA_TIMEOUT_SECONDS: int = Field(
+        default=300,
+        ge=30,
+        le=1800,
+        description="Timeout in seconds while waiting for manual CAPTCHA resolution via Telegram",
+    )
+
     GLM_API_KEY: SecretStr | None = Field(default=None, description="GLM API key")
 
     GLM_BASE_URL: str = Field(
@@ -90,8 +101,8 @@ class EpicSettings(AgentConfig):
     EPIC_ACCOUNTS: SecretStr | None = Field(
         default=None, description="Optional multiline email:password account list"
     )
-    EPIC_EMAIL: str = Field(default_factory=lambda: _env("EPIC_EMAIL", ""))
-    EPIC_PASSWORD: SecretStr = Field(default_factory=lambda: _env("EPIC_PASSWORD", ""))
+    EPIC_EMAIL: str = Field(default=lambda: _env("EPIC_EMAIL", ""))
+    EPIC_PASSWORD: SecretStr = Field(default=lambda: _env("EPIC_PASSWORD", ""))
     DISABLE_BEZIER_TRAJECTORY: bool = Field(default=False)
     RETRY_ON_FAILURE: bool = Field(
         default=False,
@@ -178,6 +189,9 @@ class EpicSettings(AgentConfig):
             provider = "glm" if self.GLM_API_KEY else "gemini"
         self.LLM_PROVIDER = provider
 
+        captcha_solver = (self.CAPTCHA_SOLVER or "llm").strip().lower()
+        self.CAPTCHA_SOLVER = captcha_solver if captcha_solver in {"llm", "manual"} else "llm"
+
         if self.GEMINI_API_KEY is None and self.GLM_API_KEY is not None:
             self.GEMINI_API_KEY = self.GLM_API_KEY
 
@@ -210,6 +224,9 @@ class EpicSettings(AgentConfig):
 
     @property
     def llm_configuration_error(self) -> str | None:
+        if (self.CAPTCHA_SOLVER or "llm").strip().lower() == "manual":
+            return None
+
         provider = (self.LLM_PROVIDER or "").strip().lower()
 
         if provider == "glm" and self.GLM_API_KEY is None:
@@ -231,5 +248,14 @@ class EpicSettings(AgentConfig):
 
 settings = EpicSettings()
 settings.ignore_request_questions = ["Please drag the crossing to complete the lines"]
-apply_llm_patch(settings)
-apply_hcaptcha_drag_patch()
+if settings.CAPTCHA_SOLVER == "manual":
+    from hcaptcha_challenger.agent import AgentV
+
+    def _manual_agent_init(self, page, agent_config=None, **kwargs):
+        self.page = page
+        self.agent_config = agent_config
+
+    AgentV.__init__ = _manual_agent_init
+else:
+    apply_llm_patch(settings)
+    apply_hcaptcha_drag_patch()
