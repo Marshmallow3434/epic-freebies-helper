@@ -21,7 +21,8 @@ from playwright.async_api import Page, Response
 from accounts import mask_email
 from settings import settings
 
-_TUNNEL_URL_RE = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
+_CF_URL_RE = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
+_LHR_URL_RE = re.compile(r"https://[a-zA-Z0-9-]+\.lhr\.life")
 _NOVNC_WEB_DIR = Path("/usr/share/novnc")
 _SECURITY_TEXT_MARKERS = (
     "one more step",
@@ -175,11 +176,26 @@ async def _wait_for_local_port(port: int, timeout: float = 12.0) -> bool:
     return False
 
 
+async def _wait_for_tunnel_http_ok(base_url: str, timeout: float = 25.0) -> bool:
+    deadline = time.monotonic() + timeout
+    target = f"{base_url}/vnc.html"
+    async with httpx.AsyncClient(
+        timeout=httpx.Timeout(5.0, connect=4.0), follow_redirects=True
+    ) as client:
+        while time.monotonic() < deadline:
+            with suppress(Exception):
+                resp = await client.get(target)
+                if resp.status_code == 200:
+                    return True
+            await asyncio.sleep(1.5)
+    return False
+
+
 class _ManualVncPortal:
     def __init__(self) -> None:
         self._procs: list[asyncio.subprocess.Process] = []
-        self._drain_task: asyncio.Task[None] | None = None
-        self.portal_url: str | None = None
+        self._drain_tasks: list[asyncio.Task[None]] = []
+        self.portal_urls: list[tuple[str, str]] = []
 
     @staticmethod
     def is_supported() -> bool:
@@ -187,8 +203,72 @@ class _ManualVncPortal:
             os.getenv("DISPLAY")
             and shutil.which("x11vnc")
             and shutil.which("websockify")
-            and shutil.which("cloudflared")
             and _NOVNC_WEB_DIR.exists()
+            and (shutil.which("ssh") or shutil.which("cloudflared"))
+        )
+
+    async def _start_ssh_tunnel(
+        self, web_port: int, vnc_password: str
+    ) -> tuple[str, str] | None:
+        if not shutil.which("ssh"):
+            return None
+        proc = await asyncio.create_subprocess_exec(
+            "ssh",
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            "UserKnownHostsFile=/dev/null",
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-o",
+            "ServerAliveInterval=30",
+            "-o",
+            "ConnectTimeout=15",
+            "-R",
+            f"80:127.0.0.1:{web_port}",
+            "nokey@localhost.run",
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        self._procs.append(proc)
+        tunnel_url = await self._read_matching_url(proc, _LHR_URL_RE, timeout=25.0)
+        if not tunnel_url:
+            return None
+        self._drain_tasks.append(asyncio.create_task(self._drain_stream(proc.stdout)))
+        if not await _wait_for_tunnel_http_ok(tunnel_url, timeout=20.0):
+            return None
+        return (
+            "Bağlantı 1 (lhr.life)",
+            f"{tunnel_url}/vnc.html?autoconnect=true&resize=scale&password={vnc_password}",
+        )
+
+    async def _start_cloudflared_tunnel(
+        self, web_port: int, vnc_password: str
+    ) -> tuple[str, str] | None:
+        if not shutil.which("cloudflared"):
+            return None
+        proc = await asyncio.create_subprocess_exec(
+            "cloudflared",
+            "tunnel",
+            "--no-autoupdate",
+            "--protocol",
+            "http2",
+            "--url",
+            f"http://127.0.0.1:{web_port}",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        self._procs.append(proc)
+        tunnel_url = await self._read_matching_url(proc, _CF_URL_RE, timeout=25.0)
+        if not tunnel_url:
+            return None
+        self._drain_tasks.append(asyncio.create_task(self._drain_stream(proc.stdout)))
+        if not await _wait_for_tunnel_http_ok(tunnel_url, timeout=25.0):
+            return None
+        return (
+            "Bağlantı 2 (Cloudflare)",
+            f"{tunnel_url}/vnc.html?autoconnect=true&resize=scale&password={vnc_password}",
         )
 
     async def __aenter__(self) -> "_ManualVncPortal":
@@ -231,36 +311,27 @@ class _ManualVncPortal:
             if not await _wait_for_local_port(web_port, timeout=12.0):
                 raise RuntimeError("websockify/noVNC did not start listening on localhost")
 
-            cf_proc = await asyncio.create_subprocess_exec(
-                "cloudflared",
-                "tunnel",
-                "--no-autoupdate",
-                "--url",
-                f"http://127.0.0.1:{web_port}",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
+            results = await asyncio.gather(
+                self._start_ssh_tunnel(web_port, vnc_password),
+                self._start_cloudflared_tunnel(web_port, vnc_password),
+                return_exceptions=True,
             )
-            self._procs.append(cf_proc)
+            self.portal_urls = [
+                item for item in results if isinstance(item, tuple) and len(item) == 2
+            ]
+            if not self.portal_urls:
+                raise RuntimeError("No verified tunnel URL became reachable (HTTP 200)")
 
-            tunnel_url = await self._read_tunnel_url(cf_proc, timeout=30.0)
-            if not tunnel_url:
-                raise RuntimeError("cloudflared quick tunnel did not emit a public URL in time")
-
-            # Drain remaining cloudflared output silently without ever logging the URL.
-            self._drain_task = asyncio.create_task(self._drain_stream(cf_proc.stdout))
-            await asyncio.sleep(1.5)
-
-            self.portal_url = (
-                f"{tunnel_url}/vnc.html?autoconnect=true&resize=scale&password={vnc_password}"
-            )
             return self
         except Exception:
             await self.__aexit__(None, None, None)
             raise
 
     @staticmethod
-    async def _read_tunnel_url(
-        proc: asyncio.subprocess.Process, timeout: float = 30.0
+    async def _read_matching_url(
+        proc: asyncio.subprocess.Process,
+        pattern: re.Pattern[str],
+        timeout: float = 25.0,
     ) -> str | None:
         if proc.stdout is None:
             return None
@@ -274,7 +345,7 @@ class _ManualVncPortal:
             if not raw_line:
                 return None
             text = raw_line.decode("utf-8", errors="ignore")
-            match = _TUNNEL_URL_RE.search(text)
+            match = pattern.search(text)
             if match:
                 return match.group(0)
         return None
@@ -288,11 +359,12 @@ class _ManualVncPortal:
                 pass
 
     async def __aexit__(self, exc_type, exc, tb) -> None:
-        if self._drain_task is not None:
-            self._drain_task.cancel()
+        for task in self._drain_tasks:
+            task.cancel()
+        for task in self._drain_tasks:
             with suppress(asyncio.CancelledError, Exception):
-                await self._drain_task
-            self._drain_task = None
+                await task
+        self._drain_tasks.clear()
 
         for proc in reversed(self._procs):
             if proc.returncode is None:
@@ -307,7 +379,7 @@ class _ManualVncPortal:
                         proc.kill()
                         await proc.wait()
         self._procs.clear()
-        self.portal_url = None
+        self.portal_urls.clear()
 
 
 async def solve_captcha_manually_via_telegram(
@@ -319,7 +391,9 @@ async def solve_captcha_manually_via_telegram(
     global _manual_timeout_abort
 
     if _manual_timeout_abort:
-        logger.warning("Skipping duplicate manual CAPTCHA prompt after previous timeout ({})", context)
+        logger.warning(
+            "Skipping duplicate manual CAPTCHA prompt after previous timeout ({})", context
+        )
         return ChallengeSignal.FAILURE
 
     solve_timeout = float(timeout_seconds or settings.MANUAL_CAPTCHA_TIMEOUT_SECONDS or 300)
@@ -382,7 +456,6 @@ async def solve_captcha_manually_via_telegram(
         if _ManualVncPortal.is_supported():
             portal = _ManualVncPortal()
             await portal.__aenter__()
-            assert portal.portal_url is not None
             msg_lines = [
                 "🧩 <b>Epic Games CAPTCHA Doğrulaması Gerekiyor</b>",
                 "",
@@ -390,12 +463,13 @@ async def solve_captcha_manually_via_telegram(
             ]
             if account_text:
                 msg_lines.append(f"Hesap: <code>{escape(account_text)}</code>")
+            msg_lines.append("")
+            for link_label, url in portal.portal_urls:
+                msg_lines.append(f'🔗 <a href="{escape(url, quote=True)}">{escape(link_label)}</a>')
             msg_lines.extend(
                 [
                     "",
-                    f'<a href="{escape(portal.portal_url, quote=True)}">🔗 Tarayıcıyı Aç ve CAPTCHA\'yı Çöz</a>',
-                    "",
-                    f"⏳ Süre: {minutes} dakika. CAPTCHA'yı çözdüğünde işlem otomatik devam edecek ve bu geçici bağlantı kapanacaktır.",
+                    f"⏳ Süre: {minutes} dakika. Biri açılmazsa diğer linki dene; çözdüğünde işlem otomatik devam edecek ve bağlantılar kapanacaktır.",
                 ]
             )
             sent = await send_telegram_html_message("\n".join(msg_lines))
@@ -405,9 +479,10 @@ async def solve_captcha_manually_via_telegram(
                     "Check TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID."
                 )
             logger.warning(
-                "Manual CAPTCHA portal active | context={} | timeout={}s | link sent to Telegram",
+                "Manual CAPTCHA portal active | context={} | timeout={}s | links={} | sent to Telegram",
                 context,
                 int(solve_timeout),
+                len(portal.portal_urls),
             )
         else:
             msg_lines = [
@@ -423,6 +498,8 @@ async def solve_captcha_manually_via_telegram(
                 context,
                 int(solve_timeout),
             )
+
+        is_login_context = context != "pre_login" and context.startswith("login")
 
         try:
             deadline = time.monotonic() + solve_timeout
@@ -445,11 +522,7 @@ async def solve_captcha_manually_via_telegram(
 
                 still_visible = await has_visible_captcha(page)
                 if not still_visible:
-                    if (
-                        context != "pre_login"
-                        and context.startswith("login")
-                        and "/id/login" not in (page.url or "").lower()
-                    ):
+                    if is_login_context and "/id/login" not in (page.url or "").lower():
                         logger.success(
                             "Manual CAPTCHA solved (login redirected) | context={}", context
                         )
@@ -458,17 +531,18 @@ async def solve_captcha_manually_via_telegram(
                             "İşleme devam ediliyor ve geçici bağlantı kapatılıyor..."
                         )
                         return ChallengeSignal.SUCCESS
-                    if absent_since is None:
-                        absent_since = time.monotonic()
-                    elif time.monotonic() - absent_since >= 2.5:
-                        logger.success(
-                            "Manual CAPTCHA solved (overlay cleared) | context={}", context
-                        )
-                        await send_telegram_html_message(
-                            f"✅ <b>CAPTCHA çözüldü!</b> ({escape(label)})\n"
-                            "İşleme devam ediliyor ve geçici bağlantı kapatılıyor..."
-                        )
-                        return ChallengeSignal.SUCCESS
+                    if not is_login_context:
+                        if absent_since is None:
+                            absent_since = time.monotonic()
+                        elif time.monotonic() - absent_since >= 2.5:
+                            logger.success(
+                                "Manual CAPTCHA solved (overlay cleared) | context={}", context
+                            )
+                            await send_telegram_html_message(
+                                f"✅ <b>CAPTCHA çözüldü!</b> ({escape(label)})\n"
+                                "İşleme devam ediliyor ve geçici bağlantı kapatılıyor..."
+                            )
+                            return ChallengeSignal.SUCCESS
                 else:
                     absent_since = None
 
