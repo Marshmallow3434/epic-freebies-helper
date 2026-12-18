@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Epic Games haftalık ücretsiz oyunlarını tarayıcı/giriş gerektirmeden HTTP üzerinden çeker."""
+"""Epic Games haftalık ücretsiz ve yaklaşan oyunlarını HTTP üzerinden çeker."""
 
 from __future__ import annotations
 
@@ -42,7 +42,6 @@ def _find_active_free_offer(element: dict[str, Any], now_utc: datetime) -> dict[
     if not isinstance(promotions, dict):
         return None
 
-    # Yalnızca aktif promosyonlara bak; gelecekteki Mystery Game (upcomingPromotionalOffers) hariç tutulur.
     offer_groups = promotions.get("promotionalOffers") or []
     if not isinstance(offer_groups, list):
         return None
@@ -69,6 +68,35 @@ def _find_active_free_offer(element: dict[str, Any], now_utc: datetime) -> dict[
                 if start_dt <= now_utc < end_dt:
                     return offer
             elif discount_price == 0:
+                return offer
+
+    return None
+
+
+def _find_upcoming_free_offer(element: dict[str, Any], now_utc: datetime) -> dict[str, Any] | None:
+    promotions = element.get("promotions")
+    if not isinstance(promotions, dict):
+        return None
+
+    offer_groups = promotions.get("upcomingPromotionalOffers") or []
+    if not isinstance(offer_groups, list):
+        return None
+
+    for group in offer_groups:
+        if not isinstance(group, dict):
+            continue
+        offers = group.get("promotionalOffers") or []
+        if not isinstance(offers, list):
+            continue
+        for offer in offers:
+            if not isinstance(offer, dict):
+                continue
+            discount_setting = offer.get("discountSetting") or {}
+            if discount_setting.get("discountPercentage") != 0:
+                continue
+
+            start_dt = _parse_iso_datetime(offer.get("startDate"))
+            if start_dt is None or start_dt >= now_utc:
                 return offer
 
     return None
@@ -107,6 +135,29 @@ def _extract_slug_from_mappings(mappings: object) -> str:
             return slug
 
     return ""
+
+
+def _has_revealed_slug(element: dict[str, Any]) -> bool:
+    if _extract_slug_from_mappings(element.get("offerMappings")):
+        return True
+    catalog_ns = element.get("catalogNs") or {}
+    if _extract_slug_from_mappings(catalog_ns.get("mappings")):
+        return True
+    if _clean_slug(element.get("productSlug")):
+        return True
+    for attr in element.get("customAttributes") or []:
+        if isinstance(attr, dict) and attr.get("key") == "com.epicgames.app.productSlug":
+            if _clean_slug(attr.get("value")):
+                return True
+    return False
+
+
+def _is_mystery_game(element: dict[str, Any]) -> bool:
+    title_lower = str(element.get("title") or "").casefold()
+    if "mystery game" in title_lower or "gizemli oyun" in title_lower:
+        return True
+    url_slug_lower = str(element.get("urlSlug") or "").casefold()
+    return "mystery" in url_slug_lower and not _has_revealed_slug(element)
 
 
 def _is_bundle_element(element: dict[str, Any]) -> bool:
@@ -168,8 +219,45 @@ def _extract_original_price(element: dict[str, Any]) -> str:
     return formatted
 
 
-def fetch_current_free_games() -> list[PromotionGame]:
-    """Epic Games Store Türkiye haftalık ücretsiz oyunlarını getirir."""
+def is_daily_holiday_drop(game: PromotionGame) -> bool:
+    start_dt = _parse_iso_datetime(game.start_date)
+    end_dt = _parse_iso_datetime(game.end_date)
+    if start_dt is None or end_dt is None:
+        return False
+    duration_seconds = (end_dt - start_dt).total_seconds()
+    return 0 < duration_seconds <= 36 * 3600
+
+
+def is_newly_started_today(
+    game: PromotionGame, now_utc: datetime | None = None, max_age_hours: float = 20.0
+) -> bool:
+    start_dt = _parse_iso_datetime(game.start_date)
+    if start_dt is None:
+        return True
+    current = now_utc or datetime.now(timezone.utc)
+    age_seconds = (current - start_dt).total_seconds()
+    return -300 <= age_seconds <= max_age_hours * 3600
+
+
+def _build_promotion_game(element: dict[str, Any], offer: dict[str, Any]) -> PromotionGame:
+    is_mystery = _is_mystery_game(element)
+    game_url = URL_FREE_GAMES_TR if is_mystery else _build_epic_store_url(element)
+    return PromotionGame(
+        title=str(element.get("title") or "Bilinmeyen Oyun").strip(),
+        id=str(element.get("id") or ""),
+        namespace=str(element.get("namespace") or ""),
+        description=str(element.get("description") or "").strip(),
+        offerType=str(element.get("offerType") or "").strip(),
+        url=game_url,
+        start_date=str(offer.get("startDate") or "").strip(),
+        end_date=str(offer.get("endDate") or "").strip(),
+        original_price=_extract_original_price(element),
+        is_mystery=is_mystery,
+    )
+
+
+def fetch_free_games_catalog() -> tuple[list[PromotionGame], list[PromotionGame]]:
+    """Epic Games Store Türkiye aktif ve yaklaşan ücretsiz oyunlarını döndürür."""
     params = {"locale": "tr", "country": "TR", "allowCountries": "TR"}
     headers = {"User-Agent": "Mozilla/5.0"}
 
@@ -195,36 +283,44 @@ def fetch_current_free_games() -> list[PromotionGame]:
         raise RuntimeError("Epic freeGamesPromotions response did not include catalog elements")
 
     now_utc = datetime.now(timezone.utc)
-    promotions: list[PromotionGame] = []
-    seen_keys: set[str] = set()
+    active_games: list[PromotionGame] = []
+    upcoming_games: list[PromotionGame] = []
+    active_keys: set[str] = set()
+    upcoming_keys: set[str] = set()
 
     for element in elements:
         if not isinstance(element, dict):
             continue
+
         active_offer = _find_active_free_offer(element, now_utc)
-        if active_offer is None:
+        if active_offer is not None:
+            promo = _build_promotion_game(element, active_offer)
+            dedup_key = promo.id or promo.url or promo.namespace
+            if dedup_key not in active_keys:
+                active_keys.add(dedup_key)
+                active_games.append(promo)
+                logger.info("Aktif ücretsiz oyun bulundu: {} -> {}", promo.title, promo.url)
             continue
 
-        game_url = _build_epic_store_url(element)
-        game_id = str(element.get("id") or "")
-        namespace = str(element.get("namespace") or "")
-        dedup_key = game_id or namespace or game_url
-        if dedup_key in seen_keys:
-            continue
-        seen_keys.add(dedup_key)
+        upcoming_offer = _find_upcoming_free_offer(element, now_utc)
+        if upcoming_offer is not None:
+            promo = _build_promotion_game(element, upcoming_offer)
+            dedup_key = promo.id or promo.url or promo.namespace
+            if dedup_key not in active_keys and dedup_key not in upcoming_keys:
+                upcoming_keys.add(dedup_key)
+                upcoming_games.append(promo)
+                logger.info(
+                    "Yaklaşan ücretsiz oyun bulundu: {} (mystery={}) -> {}",
+                    promo.title,
+                    promo.is_mystery,
+                    promo.start_date or "tarih yok",
+                )
 
-        promo = PromotionGame(
-            title=str(element.get("title") or "Bilinmeyen Oyun").strip(),
-            id=game_id,
-            namespace=namespace,
-            description=str(element.get("description") or "").strip(),
-            offerType=str(element.get("offerType") or "").strip(),
-            url=game_url,
-            start_date=str(active_offer.get("startDate") or "").strip(),
-            end_date=str(active_offer.get("endDate") or "").strip(),
-            original_price=_extract_original_price(element),
-        )
-        logger.info("Aktif ücretsiz oyun bulundu: {} -> {}", promo.title, promo.url)
-        promotions.append(promo)
+    upcoming_games.sort(key=lambda g: g.start_date or "9999")
+    return active_games, upcoming_games
 
-    return promotions
+
+def fetch_current_free_games() -> list[PromotionGame]:
+    """Epic Games Store Türkiye haftalık aktif ücretsiz oyunlarını getirir."""
+    active_games, _ = fetch_free_games_catalog()
+    return active_games

@@ -240,14 +240,59 @@ def _split_html_lines(lines: list[str], max_len: int = 3800) -> list[str]:
     return chunks
 
 
+def _build_upcoming_html_lines(upcoming_games: list[PromotionGame]) -> list[str]:
+    if not upcoming_games:
+        return []
+
+    from services.game_review_service import format_istanbul_datetime
+
+    lines = ["", "📅 <b>Önümüzdeki Haftanın / Sıradaki Ücretsiz Oyunu</b>"]
+    for upcoming in upcoming_games:
+        u_title = escape(_format_game_title(upcoming), quote=True)
+        u_url = _safe_http_url(_format_telegram_game_url(upcoming.url))
+        start_tsi = format_istanbul_datetime(upcoming.start_date)
+        end_tsi = format_istanbul_datetime(upcoming.end_date)
+
+        if upcoming.is_mystery:
+            when_part = (
+                f"⏳ {escape(start_tsi, quote=True)} tarihinde açıklanacak"
+                if start_tsi
+                else "⏳ Yakında açıklanacak"
+            )
+            link_part = (
+                f' (<a href="{escape(u_url, quote=True)}">Epic Ücretsiz Oyunlar</a>)'
+                if u_url
+                else ""
+            )
+            lines.append(f"• 🎁 <b>Gizemli Oyun</b> ({u_title}) — {when_part}{link_part}")
+        else:
+            title_part = (
+                f'<a href="{escape(u_url, quote=True)}">{u_title}</a>' if u_url else u_title
+            )
+            date_parts = [escape(part, quote=True) for part in (start_tsi, end_tsi) if part]
+            when_part = f" — ⏳ {' – '.join(date_parts)}" if date_parts else ""
+            price_part = (
+                f" (Normal Fiyat: {escape(upcoming.original_price, quote=True)})"
+                if upcoming.original_price
+                else ""
+            )
+            lines.append(f"• 🆕 {title_part}{when_part}{price_part}")
+
+    return lines
+
+
 def build_telegram_weekly_review_messages(report: WeeklyFreeGamesReport) -> list[str]:
+    from services.epic_promotions_service import is_daily_holiday_drop
     from services.game_review_service import format_istanbul_datetime, resolve_score_tier
 
     if not report.items:
-        return [
-            "🎮 <b>Epic Games Haftalık Ücretsiz Oyunlar</b>\n\n"
-            "Şu anda Epic Games Store'da aktif ücretsiz oyun bulunamadı."
+        base_lines = [
+            "🎮 <b>Epic Games Haftalık Ücretsiz Oyunlar</b>",
+            "",
+            "Şu anda Epic Games Store'da aktif ücretsiz oyun bulunamadı.",
         ]
+        base_lines.extend(_build_upcoming_html_lines(report.upcoming_games))
+        return _split_html_lines(base_lines)
 
     messages: list[str] = []
     total = len(report.items)
@@ -260,9 +305,14 @@ def build_telegram_weekly_review_messages(report: WeeklyFreeGamesReport) -> list
             _format_telegram_game_url(review.epic_url if review else game.url)
         )
         header_suffix = f" ({idx}/{total})" if total > 1 else ""
+        header_label = (
+            "🎄 <b>Epic Games Yılbaşı Gizemli Oyun İncelemesi"
+            if is_daily_holiday_drop(game)
+            else "🎮 <b>Epic Games Haftalık Ücretsiz Oyun İncelemesi"
+        )
 
         lines: list[str] = [
-            f"🎮 <b>Epic Games Haftalık Ücretsiz Oyun İncelemesi{header_suffix}</b>",
+            f"{header_label}{header_suffix}</b>",
             f"🕹️ <b>{escape(title, quote=True)}</b>",
         ]
 
@@ -276,15 +326,20 @@ def build_telegram_weekly_review_messages(report: WeeklyFreeGamesReport) -> list
 
         if review is None:
             lines.append("")
-            lines.append(
-                f"⚠️ <b>Yapay zekâ incelemesi alınamadı:</b> "
-                f"{escape(_format_error(entry.error), quote=True)}"
-            )
+            if game.is_mystery:
+                lines.append("🎁 <b>Gizemli oyun henüz Epic tarafından açıklanmadı.</b>")
+            else:
+                lines.append(
+                    f"⚠️ <b>Yapay zekâ incelemesi alınamadı:</b> "
+                    f"{escape(_format_error(entry.error), quote=True)}"
+                )
             if epic_url:
                 lines.append(
                     f'🔗 <a href="{escape(epic_url, quote=True)}">'
                     f"{escape(title, quote=True)} (Epic Games Store)</a>"
                 )
+            if idx == total:
+                lines.extend(_build_upcoming_html_lines(report.upcoming_games))
             messages.extend(_split_html_lines(lines))
             continue
 
@@ -349,6 +404,9 @@ def build_telegram_weekly_review_messages(report: WeeklyFreeGamesReport) -> list
             )
         else:
             lines.append(f"• <b>Steam:</b> {escape(review.steam_score, quote=True)}")
+
+        if idx == total:
+            lines.extend(_build_upcoming_html_lines(report.upcoming_games))
 
         messages.extend(_split_html_lines(lines))
 

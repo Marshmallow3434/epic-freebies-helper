@@ -648,12 +648,29 @@ def review_game_with_gemini(
 
 
 async def review_weekly_free_games(
-    games: list[PromotionGame], *, api_key: str, model: str | None = None, base_url: str = ""
+    games: list[PromotionGame],
+    *,
+    upcoming_games: list[PromotionGame] | None = None,
+    api_key: str,
+    model: str | None = None,
+    base_url: str = "",
 ) -> WeeklyFreeGamesReport:
     resolved_model = resolve_gemini_model(model)
     entries: list[GameReviewEntry] = []
 
     for game in games:
+        if game.is_mystery:
+            logger.info("Gizemli oyun henüz açıklanmamış; AI incelemesi atlandı: {}", game.title)
+            entries.append(
+                GameReviewEntry(
+                    game=game,
+                    review=None,
+                    error="Oyun henüz Epic tarafından açıklanmadı (Gizemli Oyun).",
+                    model_used=resolved_model,
+                )
+            )
+            continue
+
         logger.info("Gemini AI ile oyun inceleniyor: {} (tercih={})", game.title, resolved_model)
         try:
             review, used_model = await asyncio.to_thread(
@@ -682,17 +699,63 @@ async def review_weekly_free_games(
                 GameReviewEntry(game=game, review=None, error=safe_error, model_used=resolved_model)
             )
 
-    return WeeklyFreeGamesReport(generated_at=datetime.now(timezone.utc).isoformat(), items=entries)
+    return WeeklyFreeGamesReport(
+        generated_at=datetime.now(timezone.utc).isoformat(),
+        items=entries,
+        upcoming_games=list(upcoming_games or []),
+    )
+
+
+def _build_upcoming_markdown_lines(upcoming_games: list[PromotionGame]) -> list[str]:
+    if not upcoming_games:
+        return []
+
+    lines = ["", "---", "", "### 📅 Önümüzdeki Haftanın / Sıradaki Ücretsiz Oyunu", ""]
+    for upcoming in upcoming_games:
+        start_tsi = format_istanbul_datetime(upcoming.start_date)
+        end_tsi = format_istanbul_datetime(upcoming.end_date)
+
+        if upcoming.is_mystery:
+            when_bits = f"Açıklanma: **{start_tsi or 'Yakında'}**"
+            if end_tsi:
+                when_bits += f" (Bitiş: {end_tsi})"
+            lines.append(
+                f"- 🎁 **Gizemli Oyun** ({upcoming.title}) — {when_bits} — "
+                f"[Epic Ücretsiz Oyunlar]({upcoming.url})"
+            )
+        else:
+            details: list[str] = []
+            if start_tsi:
+                details.append(f"Başlangıç: **{start_tsi}**")
+            if end_tsi:
+                details.append(f"Bitiş: **{end_tsi}**")
+            if upcoming.original_price:
+                details.append(f"Normal Fiyat: {upcoming.original_price}")
+            suffix = f" — {' | '.join(details)}" if details else ""
+            lines.append(f"- 🆕 **[{upcoming.title}]({upcoming.url})**{suffix}")
+
+    return lines
 
 
 def build_markdown_report(report: WeeklyFreeGamesReport) -> str:
-    if not report.items:
-        return (
-            "## 🎮 Epic Games Haftalık Ücretsiz Oyunlar\n\n"
-            "Şu anda Epic Games Store'da aktif ücretsiz oyun bulunamadı."
-        )
+    from services.epic_promotions_service import is_daily_holiday_drop
 
-    sections = ["## 🎮 Epic Games Haftalık Ücretsiz Oyun İncelemesi"]
+    if not report.items:
+        sections = [
+            "## 🎮 Epic Games Haftalık Ücretsiz Oyunlar",
+            "",
+            "Şu anda Epic Games Store'da aktif ücretsiz oyun bulunamadı.",
+        ]
+        sections.extend(_build_upcoming_markdown_lines(report.upcoming_games))
+        return "\n".join(sections).strip() + "\n"
+
+    is_holiday = any(is_daily_holiday_drop(entry.game) for entry in report.items)
+    header = (
+        "## 🎄 Epic Games Yılbaşı Gizemli Oyun İncelemesi"
+        if is_holiday
+        else "## 🎮 Epic Games Haftalık Ücretsiz Oyun İncelemesi"
+    )
+    sections = [header]
     if generated_tsi := format_istanbul_datetime(report.generated_at):
         sections.append(f"\n_Oluşturulma zamanı: {generated_tsi}_")
 
@@ -711,12 +774,20 @@ def build_markdown_report(report: WeeklyFreeGamesReport) -> str:
             sections.append(" | ".join(meta_parts))
 
         if review is None:
-            sections.extend(
-                [
-                    f"\n> ⚠️ Yapay zekâ incelemesi alınamadı: `{entry.error or 'Bilinmeyen hata'}`",
-                    f"\n- **Epic Games Linki:** {game.url}",
-                ]
-            )
+            if game.is_mystery:
+                sections.extend(
+                    [
+                        "\n> 🎁 Gizemli oyun henüz Epic tarafından açıklanmadı.",
+                        f"\n- **Epic Ücretsiz Oyunlar:** {game.url}",
+                    ]
+                )
+            else:
+                sections.extend(
+                    [
+                        f"\n> ⚠️ Yapay zekâ incelemesi alınamadı: `{entry.error or 'Bilinmeyen hata'}`",
+                        f"\n- **Epic Games Linki:** {game.url}",
+                    ]
+                )
             continue
 
         tier_label, tier_desc = resolve_score_tier(review.score)
@@ -770,4 +841,5 @@ def build_markdown_report(report: WeeklyFreeGamesReport) -> str:
             if entry.model_used:
                 sections.append(f"\n_Model: `{entry.model_used}`_")
 
+    sections.extend(_build_upcoming_markdown_lines(report.upcoming_games))
     return "\n".join(sections).strip() + "\n"

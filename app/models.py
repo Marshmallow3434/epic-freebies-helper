@@ -36,6 +36,7 @@ class PromotionGame(BaseModel):
     start_date: str = ""
     end_date: str = ""
     original_price: str = ""
+    is_mystery: bool = False
 
 
 GameCategory = Literal[
@@ -143,3 +144,4 @@ class GameReviewEntry(BaseModel):
 class WeeklyFreeGamesReport(BaseModel):
     generated_at: str
     items: list[GameReviewEntry] = Field(default_factory=list)
+    upcoming_games: list[PromotionGame] = Field(default_factory=list)

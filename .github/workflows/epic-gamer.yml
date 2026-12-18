@@ -3,8 +3,11 @@ name: Epic Weekly Free Games AI Review (Scheduled)
 on:
   workflow_dispatch: # Manuel tetikleme
   schedule:
-    # Her Perşembe UTC 16:20 (TR saatiyle 19:20), yaz/kış saati fark etmeksizin Epic haftalık ücretsiz oyunları yenilendikten sonra çalışır.
-    - cron: '20 16 * * 4'
+    # Her Perşembe 19:05 TSİ (16:05 UTC) - Yıl boyu haftalık ücretsiz oyunlar
+    - cron: '5 16 * * 4'
+    # Yılbaşı Gizemli Oyun Kampanyası (18 Aralık - 7 Ocak dahil, her gün 19:05 TSİ / 16:05 UTC)
+    - cron: '5 16 15-31 12 *'
+    - cron: '5 16 1-7 1 *'
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -23,21 +26,52 @@ jobs:
     if: github.repository != 'Ronchy2000/epic-freebies-helper'
 
     steps:
+      - name: Evaluate schedule guard
+        id: guard
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          month=$(date -u +%-m)
+          day=$(date -u +%-d)
+          dow=$(date -u +%u) # 4 = Perşembe
+
+          if [ "$EVENT_NAME" = "schedule" ] && [ "$EVENT_SCHEDULE" = "5 16 * * 4" ]; then
+            if { [ "$month" -eq 12 ] && [ "$day" -ge 15 ]; } || { [ "$month" -eq 1 ] && [ "$day" -le 7 ]; }; then
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              echo "only_new_today=false" >> "$GITHUB_OUTPUT"
+              echo "Yılbaşı günlük zamanlaması bu Perşembe zaten çalıştığı için tekrarlanan tetikleme atlandı."
+              exit 0
+            fi
+          fi
+
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT_NAME" = "schedule" ] && [ "$dow" -ne 4 ]; then
+            echo "only_new_today=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "only_new_today=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Checkout repository
+        if: steps.guard.outputs.skip != 'true'
         uses: actions/checkout@v6
 
       - name: Install uv
+        if: steps.guard.outputs.skip != 'true'
         uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
         with:
           enable-cache: true
 
       - name: Set up Python
+        if: steps.guard.outputs.skip != 'true'
         run: uv python install 3.12
 
       - name: Install dependencies
+        if: steps.guard.outputs.skip != 'true'
         run: uv sync
 
       - name: Run Epic Weekly Free Games AI Review
+        if: steps.guard.outputs.skip != 'true'
         env:
           # API anahtarları ve Telegram bilgileri GitHub Actions Secrets altında tutulmalıdır.
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -46,6 +80,7 @@ jobs:
           GEMINI_ENABLE_GOOGLE_SEARCH: ${{ vars.GEMINI_ENABLE_GOOGLE_SEARCH || 'false' }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          ONLY_NEW_TODAY: ${{ steps.guard.outputs.only_new_today }}
           # Actions üzerinde GitHub cron zamanlaması kullanıldığı için dahili zamanlayıcı kapalıdır.
           ENABLE_APSCHEDULER: false
           PYTHONPATH: app
@@ -55,7 +90,7 @@ jobs:
           uv run app/deploy.py
 
       - name: Write success summary
-        if: success()
+        if: success() && steps.guard.outputs.skip != 'true'
         run: |
           if [ -s app/volumes/runtime/weekly_review_report.md ]; then
             cat app/volumes/runtime/weekly_review_report.md >> "$GITHUB_STEP_SUMMARY"
@@ -68,7 +103,7 @@ jobs:
           fi
 
       - name: Write failure summary
-        if: failure()
+        if: failure() && steps.guard.outputs.skip != 'true'
         run: |
           if grep -Rqs -E 'Invalid Gemini configuration|GEMINI_API_KEY is empty' app/volumes/logs/ 2>/dev/null; then
             {
@@ -107,7 +142,7 @@ jobs:
           fi
 
       - name: Upload runtime artifacts
-        if: always()
+        if: always() && steps.guard.outputs.skip != 'true'
         uses: actions/upload-artifact@v7
         with:
           name: epic-runtime-${{ github.run_id }}
@@ -116,7 +151,7 @@ jobs:
           retention-days: 7
 
       - name: Upload log artifacts
-        if: always()
+        if: always() && steps.guard.outputs.skip != 'true'
         uses: actions/upload-artifact@v7
         with:
           name: epic-logs-${{ github.run_id }}

@@ -1655,3 +1655,26 @@
   - 扩展 `_fetch_steam_context()` 以免费公开数据源替代联网搜索：汇总 Steam Store API（`storesearch` / `appdetails` / 土耳其语页面好评摘要）、Steam Web API 实时在线人数（`GetNumberOfCurrentPlayers`）及 SteamSpy 好评/差评数与平均/中位游玩时长，在提示词中作为已验证数据提供，并对返回的 `steam_score` / `steam_url` 做保底补全。
   - 在 `.github/workflows/epic-gamer.yml` 增加 `GEMINI_ENABLE_GOOGLE_SEARCH` 透传与 429 配额失败摘要分类，在 `.env.example` 补充说明。
   - 验证结果：遵循仓库规则未执行单元测试；`black -C -l 100`、`ruff check`、`py_compile`、workflow YAML 校验、`git diff --check` 与 `_fetch_steam_context('My Time at Sandrock')` 实测（返回 `Çok Olumlu (%88, ~24.390 inceleme)`、`players=1010`、`dlcs=16`、`avg_h=57.1`）均通过，随后提交并重新触发线上 Actions 验证。
+
+### 2026-12-18 增加下周/即将上线免费游戏播报、19:05 TSİ 定时与圣诞跨年每日神秘游戏调度
+
+- 现象：
+  - 用户要求每周四 19:05 TSİ 定时推送本周免费游戏评估的同时，一并播报即将上线（下周/下一款）的免费游戏。
+  - 同时要求在年底神秘游戏活动期间（涵盖 2026 年 12 月 18 日 19:00 TSİ 至 2027 年 1 月 7 日 19:00 TSİ 的每日 24 小时轮换）每天 19:05 TSİ 自动检测并推送新揭晓的神秘游戏，并在非周四没有新游戏上线时不重复刷屏。
+- 根因判断：
+  - 原 `epic_promotions_service` 仅读取 `promotionalOffers`，忽略了 `upcomingPromotionalOffers` 中已公布的下周游戏或隐藏状态的神秘游戏占位条目（`Mystery Game`）。
+  - 原调度仅配置了每周四 UTC 16:20（19:20 TSİ），无法覆盖 19:05 TSİ 的需求与 12 月 15 日—1 月 7 日活动期间的每日更新，且若直接叠加每周四与每日 cron 会导致周四重复触发。
+- 改动文件：
+  - `app/models.py`
+  - `app/services/epic_promotions_service.py`
+  - `app/services/game_review_service.py`
+  - `app/services/telegram_notification_service.py`
+  - `app/deploy.py`
+  - `.github/workflows/epic-gamer.yml`
+  - `docs/maintenance-log.md`
+- 处理结果：
+  - 在 `PromotionGame` 增加 `is_mystery` 标识，在 `WeeklyFreeGamesReport` 增加 `upcoming_games` 列表。
+  - 在 `app/services/epic_promotions_service.py` 新增 `fetch_free_games_catalog()`、`is_daily_holiday_drop()` 与 `is_newly_started_today()`，准确区分已揭晓商品与隐藏神秘游戏占位（不会把已揭晓但沿用 `mysterygame` urlSlug 的商品误判为神秘游戏），同时收集并按开始时间排序 `upcoming_games`。
+  - 在 `game_review_service.py` 与 `telegram_notification_service.py` 为每日限免切换 `🎄 Epic Games Yılbaşı Gizemli Oyun İncelemesi` 标题，并在 Markdown 摘要与 Telegram HTML 消息末尾追加「Önümüzdeki Haftanın / Sıradaki Ücretsiz Oyunu」区块（分别展示已揭晓游戏链接/时间与神秘游戏揭晓倒计时）。
+  - 在 `.github/workflows/epic-gamer.yml` 与 `app/deploy.py` 配置每周四 19:05 TSİ（`5 16 * * 4`）与 12/15–12/31、1/1–1/7 每日 19:05 TSİ（`5 16 15-31 12 *`、`5 16 1-7 1 *`）调度；新增 `Evaluate schedule guard` 与 `ONLY_NEW_TODAY` 过滤，既避免周四双跑，又确保非周四在无当日新游戏时跳过重复推送。
+  - 验证结果：遵循仓库规则未执行单元测试；`black -C -l 100`、`ruff check`、`py_compile`、workflow YAML 3 条 cron 校验、`fetch_free_games_catalog()` 实时目录测试（同时返回 `My Time at Sandrock` 与 `Mystery Game 3 - Holiday Sale 2026`）、格式化输出校验及 `git diff --check` 均通过；随后推送至 `feat/weekly-ai-review` 并执行线上 Actions 实测。

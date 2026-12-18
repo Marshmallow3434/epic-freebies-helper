@@ -2,25 +2,27 @@
 """
 Epic Games Haftalık Ücretsiz Oyun Bildirim ve Gemini AI İnceleme Modülü
 
-Tarayıcı otomasyonu veya satın alma işlemi yapmadan aktif haftalık ücretsiz
-oyunları bulur, Gemini AI + Google Arama ile oyunu değerlendirir ve sonucu
-Telegram ile çalışma raporlarına iletir.
+Tarayıcı otomasyonu veya satın alma işlemi yapmadan aktif ve yaklaşan ücretsiz
+oyunları bulur, Gemini AI ile değerlendirir ve sonucu Telegram ile çalışma
+raporlarına iletir.
 """
 
 from __future__ import annotations
 
 import asyncio
+import os
 import signal
-from datetime import datetime
+from datetime import datetime, timezone as dt_timezone
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from loguru import logger
 from pytz import timezone
 
-from models import WeeklyFreeGamesReport
-from services.epic_promotions_service import fetch_current_free_games
+from models import PromotionGame, WeeklyFreeGamesReport
+from services.epic_promotions_service import fetch_free_games_catalog, is_newly_started_today
 from services.game_review_service import (
+    _build_upcoming_markdown_lines,
     build_markdown_report,
     resolve_gemini_model,
     resolve_score_tier,
@@ -41,22 +43,41 @@ init_log(
 )
 
 TIMEZONE = timezone("Europe/Istanbul")
+_TRUTHY = {"1", "true", "yes", "on"}
 
 
-def _save_runtime_reports(report: WeeklyFreeGamesReport) -> None:
+def _resolve_only_new_today(only_new_today: bool | None) -> bool:
+    if only_new_today is not None:
+        return only_new_today
+    return os.getenv("ONLY_NEW_TODAY", "").strip().lower() in _TRUTHY
+
+
+def _save_runtime_reports(report: WeeklyFreeGamesReport, markdown_override: str = "") -> None:
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
     markdown_path = RUNTIME_DIR.joinpath("weekly_review_report.md")
     json_path = RUNTIME_DIR.joinpath("weekly_review_report.json")
 
-    markdown_text = build_markdown_report(report)
+    markdown_text = markdown_override or build_markdown_report(report)
     markdown_path.write_text(markdown_text, encoding="utf-8")
     json_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
     logger.debug("Haftalık rapor dosyaları kaydedildi: {} | {}", markdown_path, json_path)
 
 
+def _build_skipped_daily_markdown(upcoming_games: list[PromotionGame]) -> str:
+    lines = [
+        "## 🎄 Epic Games Günlük Kontrol",
+        "",
+        "Bugün yeni açıklanan ücretsiz oyun yok (mevcut ücretsiz oyun daha önce başladı); tekrar bildirim gönderilmedi.",
+    ]
+    lines.extend(_build_upcoming_markdown_lines(upcoming_games))
+    return "\n".join(lines).strip() + "\n"
+
+
 @logger.catch(reraise=True)
-async def run_weekly_free_games_review() -> WeeklyFreeGamesReport:
-    """Aktif Epic ücretsiz oyunlarını çeker, Gemini AI ile inceler ve raporlar."""
+async def run_weekly_free_games_review(
+    *, only_new_today: bool | None = None
+) -> WeeklyFreeGamesReport:
+    """Aktif ve yaklaşan Epic ücretsiz oyunlarını çeker, Gemini AI ile inceler ve raporlar."""
     api_key = settings.resolved_gemini_api_key
     if not api_key:
         config_error = (
@@ -68,20 +89,46 @@ async def run_weekly_free_games_review() -> WeeklyFreeGamesReport:
             await send_error_to_telegram(config_error)
         raise RuntimeError(config_error)
 
+    filter_new_only = _resolve_only_new_today(only_new_today)
     resolved_model = resolve_gemini_model(settings.GEMINI_MODEL)
     logger.info(
-        "Çalışma özeti | mod=report_only | gemini_model={} | base_url={} | telegram={}",
+        "Çalışma özeti | mod=report_only | only_new_today={} | gemini_model={} | base_url={} | telegram={}",
+        filter_new_only,
         resolved_model,
         settings.GEMINI_BASE_URL or "official",
         "enabled" if telegram_notifications_enabled() else "disabled",
     )
 
     try:
-        games = await asyncio.to_thread(fetch_current_free_games)
-        logger.info("Aktif ücretsiz oyun sayısı: {}", len(games))
+        active_games, upcoming_games = await asyncio.to_thread(fetch_free_games_catalog)
+        logger.info(
+            "Aktif ücretsiz oyun sayısı: {} | Yaklaşan oyun sayısı: {}",
+            len(active_games),
+            len(upcoming_games),
+        )
+
+        if filter_new_only:
+            active_games = [game for game in active_games if is_newly_started_today(game)]
+            if not active_games:
+                logger.info(
+                    "Bugün yeni açıklanan ücretsiz oyun yok (mevcut ücretsiz oyun daha önce başladı); tekrar bildirim atlandı."
+                )
+                skipped_report = WeeklyFreeGamesReport(
+                    generated_at=datetime.now(dt_timezone.utc).isoformat(),
+                    items=[],
+                    upcoming_games=upcoming_games,
+                )
+                _save_runtime_reports(
+                    skipped_report, markdown_override=_build_skipped_daily_markdown(upcoming_games)
+                )
+                return skipped_report
 
         report = await review_weekly_free_games(
-            games, api_key=api_key, model=resolved_model, base_url=settings.GEMINI_BASE_URL
+            active_games,
+            upcoming_games=upcoming_games,
+            api_key=api_key,
+            model=resolved_model,
+            base_url=settings.GEMINI_BASE_URL,
         )
     except Exception as err:
         logger.error("Haftalık ücretsiz oyun incelemesi başarısız: {}", err)
@@ -117,8 +164,14 @@ async def run_weekly_free_games_review() -> WeeklyFreeGamesReport:
     return report
 
 
+async def _run_holiday_daily_review() -> None:
+    if datetime.now(TIMEZONE).weekday() == 3:
+        return
+    await run_weekly_free_games_review(only_new_today=True)
+
+
 async def deploy() -> None:
-    """Raporlama akışını hemen çalıştırır ve isteğe bağlı haftalık zamanlayıcıyı başlatır."""
+    """Raporlama akışını hemen çalıştırır ve isteğe bağlı zamanlayıcıyı başlatır."""
     await run_weekly_free_games_review()
 
     if not settings.ENABLE_APSCHEDULER:
@@ -128,9 +181,30 @@ async def deploy() -> None:
     scheduler = AsyncIOScheduler()
     scheduler.add_job(
         run_weekly_free_games_review,
-        trigger=CronTrigger(day_of_week="thu", hour="19", minute="20", timezone="Europe/Istanbul"),
+        trigger=CronTrigger(day_of_week="thu", hour="19", minute="5", timezone="Europe/Istanbul"),
         id="weekly_epic_free_games_review_task",
         name="weekly_epic_free_games_review_task",
+        kwargs={"only_new_today": False},
+        replace_existing=False,
+        max_instances=1,
+    )
+    scheduler.add_job(
+        _run_holiday_daily_review,
+        trigger=CronTrigger(
+            month="12", day="15-31", hour="19", minute="5", timezone="Europe/Istanbul"
+        ),
+        id="holiday_december_free_games_review_task",
+        name="holiday_december_free_games_review_task",
+        replace_existing=False,
+        max_instances=1,
+    )
+    scheduler.add_job(
+        _run_holiday_daily_review,
+        trigger=CronTrigger(
+            month="1", day="1-7", hour="19", minute="5", timezone="Europe/Istanbul"
+        ),
+        id="holiday_january_free_games_review_task",
+        name="holiday_january_free_games_review_task",
         replace_existing=False,
         max_instances=1,
     )
@@ -145,7 +219,7 @@ async def deploy() -> None:
     signal.signal(signal.SIGTERM, signal_handler)
 
     scheduler.start()
-    logger.debug("Epic haftalık AI inceleme zamanlayıcısı başlatıldı")
+    logger.debug("Epic haftalık ve yılbaşı AI inceleme zamanlayıcısı başlatıldı")
     logger.debug(f"Current time: {datetime.now(TIMEZONE).strftime('%Y-%m-%d %H:%M:%S %Z')}")
 
     for job in scheduler.get_jobs():
