@@ -23,7 +23,7 @@ def telegram_notifications_enabled() -> bool:
 
 def _format_error(error: Exception | str | None) -> str:
     if error is None:
-        return "未知错误"
+        return "Bilinmeyen hata"
 
     message = str(error).strip() or type(error).__name__
     lines = [line.strip() for line in message.splitlines() if line.strip()]
@@ -39,12 +39,12 @@ def _format_error(error: Exception | str | None) -> str:
         message = f"{prefix}: {message}"
 
     if len(message) > 360:
-        return message[:350] + "...(已截断)"
+        return message[:350] + "...(kısaltıldı)"
     return message
 
 
 def _format_game_title(game: PromotionGame) -> str:
-    return game.title or game.url or "Unknown"
+    return game.title or game.url or "Bilinmeyen Oyun"
 
 
 def _format_telegram_game_url(url: str) -> str:
@@ -54,7 +54,7 @@ def _format_telegram_game_url(url: str) -> str:
 
     path = parts.path
     if path == "/en-US" or path.startswith("/en-US/"):
-        path = f"/zh-CN{path[len('/en-US'):]}"
+        path = f"/tr{path[len('/en-US'):]}"
 
     return urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
 
@@ -69,7 +69,7 @@ def _format_game_link(game: PromotionGame) -> str:
 
 def _format_games(games: list[PromotionGame]) -> str:
     if not games:
-        return "无"
+        return "Yok"
 
     lines = []
     for game in games:
@@ -83,50 +83,50 @@ def build_telegram_summary_message(
     account_label: str | None = None,
 ) -> str:
     if summary.error_message and summary.newly_claimed_promotions:
-        status = "部分成功"
+        status = "Kısmen Başarılı"
     elif summary.error_message:
-        status = "失败"
+        status = "Başarısız"
     elif summary.unconfirmed_promotions:
-        status = "需确认"
+        status = "Onay Gerekiyor"
     else:
-        status = "成功"
+        status = "Başarılı"
 
-    sections = ["Epic 周免领取结果"]
+    sections = ["🎮 Epic Games Haftalık Ücretsiz Oyun Sonucu"]
 
     if account_label:
-        sections.extend(["", f"账号：{escape(account_label, quote=True)}"])
+        sections.extend(["", f"Hesap: {escape(account_label, quote=True)}"])
 
     sections.extend(
         [
             "",
-            f"运行状态：{status}",
+            f"Durum: {status}",
             "",
-            "本周游戏：",
+            "Bu Haftanın Oyunları:",
             _format_games(summary.all_promotions),
             "",
-            "本次新领取：",
+            "Yeni Alınanlar:",
             _format_games(summary.newly_claimed_promotions),
             "",
-            "之前已领取：",
+            "Daha Önce Alınmış:",
             _format_games(summary.previously_claimed_promotions),
         ]
     )
 
     if summary.unconfirmed_promotions:
-        sections.extend(["", "未确认成功：", _format_games(summary.unconfirmed_promotions)])
+        sections.extend(["", "Doğrulanamayanlar:", _format_games(summary.unconfirmed_promotions)])
 
     if summary.failed_promotions:
-        sections.extend(["", "领取失败：", _format_games(summary.failed_promotions)])
+        sections.extend(["", "Alınamayanlar:", _format_games(summary.failed_promotions)])
 
     if summary.error_message:
         sections.extend(
-            ["", "失败原因：", escape(_format_error(summary.error_message), quote=True)]
+            ["", "Hata Nedeni:", escape(_format_error(summary.error_message), quote=True)]
         )
 
     message = "\n".join(sections)
     if len(message) > 3900:
         message = message[:3850].rsplit("\n", 1)[0]
-        return message + "\n...(内容过长已截断)"
+        return message + "\n...(mesaj çok uzun olduğu için kısaltıldı)"
     return message
 
 
