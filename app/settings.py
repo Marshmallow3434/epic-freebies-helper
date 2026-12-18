@@ -29,7 +29,7 @@ class _SafeChallengePayload:
         return "unknown" if sanitized in {"", ".", ".."} else sanitized
 
 
-# --- 核心路径定义 ---
+# --- Temel Dizin Tanımları ---
 PROJECT_ROOT = Path(__file__).parent
 VOLUMES_DIR = PROJECT_ROOT.joinpath("volumes")
 LOG_DIR = VOLUMES_DIR.joinpath("logs")
@@ -57,7 +57,7 @@ def _coerce_secret_input(value: object) -> str | None:
     return value or None
 
 
-# === 配置类定义 ===
+# === Yapılandırma Sınıfı ===
 class EpicSettings(AgentConfig):
     model_config = SettingsConfigDict(env_file=".env", env_ignore_empty=True, extra="ignore")
 
