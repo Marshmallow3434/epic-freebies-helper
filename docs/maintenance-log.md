@@ -1636,3 +1636,22 @@
   - 扩展 `app/services/telegram_notification_service.py`，保留旧汇总函数兼容性的同时新增 `build_telegram_weekly_review_messages`（按行边界安全切分 `<= 3800` 字符 HTML 消息并全量转义）与 `send_weekly_review_to_telegram` / `send_error_to_telegram`。
   - 重写 `app/deploy.py` 与 `.github/workflows/epic-gamer.yml` 为无浏览器、无下单的纯报告流程；移除 `xvfb` / `cloudflared` / `Camoufox` / `Playwright Firefox` 安装步骤，调整 cron 为 `20 16 * * 4`，将生成的 `weekly_review_report.md` 写入 `$GITHUB_STEP_SUMMARY` 并保留 runtime/logs 产物上传。
   - 验证结果：遵循仓库规则未执行单元测试；已完成 `uv lock` / `uv sync`（`google-genai==3.11.1`）、`py_compile`、`black -C -l 100`、`ruff check`、静态模块导入与扁平 JSON Schema/纯函数校验、workflow YAML 解析校验及 `git diff --check`，均全部通过。未在本地执行带真实 `GEMINI_API_KEY` 或 `TELEGRAM_BOT_TOKEN` 的线上端到端发送。
+
+### 2026-12-18 适配 Gemini Free Tier 免费 API（关闭默认付费 Google Search 并补齐免费 Steam 实时数据）
+
+- 现象：
+  - 线上实测 GitHub Actions run `50314698612` 成功识别本周免费游戏 `My Time at Sandrock` 并发送了 Telegram 降级通知，但 Gemini 调用在两次尝试后均返回 `RateLimitError (HTTP 429: You exceeded your current quota...)`，且每次尝试卡顿约 2 分钟。
+- 根因判断：
+  - 用户使用的是 Gemini API **Free Tier（免费版）**；根据 Gemini 官方定价文档，`gemini-4-hydrogen` / `gemini-3.5-flash-lite` / `gemini-3.1-flash-lite` 的纯文本与结构化 JSON 输出均为免费，但 **Grounding with Google Search（`tools=[{"type": "google_search"}]`）仅对 Paid Tier（付费版）开放**，在免费版上会直接触发 429 配额拒绝。
+  - 此外，`google-genai` SDK 默认对 429 进行最多 5 次、最高 60 秒间隔的指数退避重试，放大了单次失败耗时；旧截断长度（300 字符）也会截掉报错中的具体指标字段。
+- 改动文件：
+  - `app/services/game_review_service.py`
+  - `.github/workflows/epic-gamer.yml`
+  - `.env.example`
+  - `docs/maintenance-log.md`
+- 处理结果：
+  - 将 `tools=[{"type": "google_search"}]` 改为默认关闭，新增可选开关 `GEMINI_ENABLE_GOOGLE_SEARCH`（默认 `false`，且即使开启若遇 `400/429` 也会立即关闭工具并降级重试）。
+  - 为 `genai.Client` 传入快速退避参数 `retry_options={"attempts": 2, "initial_delay": 1.0, "max_delay": 4.0}`，并增加免费模型自动回退链（`[首选模型, gemini-4-hydrogen, gemini-3.5-flash-lite, gemini-3.1-flash-lite]`），在 `429/404/503` 时自动切换下一个免费模型；将日志错误截断放宽至 600/800 字符。
+  - 扩展 `_fetch_steam_context()` 以免费公开数据源替代联网搜索：汇总 Steam Store API（`storesearch` / `appdetails` / 土耳其语页面好评摘要）、Steam Web API 实时在线人数（`GetNumberOfCurrentPlayers`）及 SteamSpy 好评/差评数与平均/中位游玩时长，在提示词中作为已验证数据提供，并对返回的 `steam_score` / `steam_url` 做保底补全。
+  - 在 `.github/workflows/epic-gamer.yml` 增加 `GEMINI_ENABLE_GOOGLE_SEARCH` 透传与 429 配额失败摘要分类，在 `.env.example` 补充说明。
+  - 验证结果：遵循仓库规则未执行单元测试；`black -C -l 100`、`ruff check`、`py_compile`、workflow YAML 校验、`git diff --check` 与 `_fetch_steam_context('My Time at Sandrock')` 实测（返回 `Çok Olumlu (%88, ~24.390 inceleme)`、`players=1010`、`dlcs=16`、`avg_h=57.1`）均通过，随后提交并重新触发线上 Actions 验证。

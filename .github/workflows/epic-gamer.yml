@@ -43,6 +43,7 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_BASE_URL: ${{ secrets.GEMINI_BASE_URL }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL || secrets.GEMINI_MODEL }}
+          GEMINI_ENABLE_GOOGLE_SEARCH: ${{ vars.GEMINI_ENABLE_GOOGLE_SEARCH || 'false' }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           # Actions üzerinde GitHub cron zamanlaması kullanıldığı için dahili zamanlayıcı kapalıdır.
@@ -76,6 +77,15 @@ jobs:
               echo "Gemini API anahtarı eksik veya boş."
               echo
               echo "- \`GEMINI_API_KEY\` değerinin **Variables** yerine **Secrets** bölümüne eklendiğinden emin olun."
+            } >> "$GITHUB_STEP_SUMMARY"
+          elif grep -Rqs -E '429|RateLimitError|exceeded your current quota' app/volumes/logs/ 2>/dev/null; then
+            {
+              echo "## İşlem tamamlanamadı: Gemini API kota / hız sınırı (429)"
+              echo
+              echo "Gemini API ücretsiz katman (Free Tier) kotası veya istek hız sınırı aşıldı."
+              echo
+              echo "- Google AI Studio üzerinden kota durumunuzu kontrol edin: https://aistudio.google.com/rate-limit"
+              echo "- Ücretsiz katmanda \`GEMINI_ENABLE_GOOGLE_SEARCH=false\` olarak bırakın (Google Search grounding yalnızca ücretli katmanda aktiftir)."
             } >> "$GITHUB_STEP_SUMMARY"
           else
             {
